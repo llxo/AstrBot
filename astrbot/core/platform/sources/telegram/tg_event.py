@@ -47,6 +47,9 @@ class TelegramPlatformEvent(AstrMessageEvent):
     # Telegram 的最大消息长度限制
     MAX_MESSAGE_LENGTH = 4096
 
+    # Bot API 10.1 Rich Message limit is 32768 UTF-8 chars; keep a small safety margin
+    RICH_MAX_MESSAGE_LENGTH = 32000
+
     SPLIT_PATTERNS = {
         "paragraph": re.compile(r"\n\n"),
         "line": re.compile(r"\n"),
@@ -84,23 +87,26 @@ class TelegramPlatformEvent(AstrMessageEvent):
         platform_meta: PlatformMetadata,
         session_id: str,
         client: ExtBot,
+        rich_message_enabled: bool = False,
     ) -> None:
         super().__init__(message_str, message_obj, platform_meta, session_id)
         self.client = client
+        self.rich_message_enabled = rich_message_enabled
 
     @classmethod
-    def _split_message(cls, text: str) -> list[str]:
-        if len(text) <= cls.MAX_MESSAGE_LENGTH:
+    def _split_message(cls, text: str, max_length: int | None = None) -> list[str]:
+        limit = max_length or cls.MAX_MESSAGE_LENGTH
+        if len(text) <= limit:
             return [text]
 
         chunks = []
         while text:
-            if len(text) <= cls.MAX_MESSAGE_LENGTH:
+            if len(text) <= limit:
                 chunks.append(text)
                 break
 
-            split_point = cls.MAX_MESSAGE_LENGTH
-            segment = text[: cls.MAX_MESSAGE_LENGTH]
+            split_point = limit
+            segment = text[:limit]
 
             for _, pattern in cls.SPLIT_PATTERNS.items():
                 if matches := list(pattern.finditer(segment)):
@@ -119,8 +125,41 @@ class TelegramPlatformEvent(AstrMessageEvent):
         client: ExtBot,
         text: str,
         payload: dict[str, Any],
+        rich_message: bool = False,
     ) -> None:
-        """按 Telegram 限制切分文本后逐段发送。"""
+        """Send text chunks via sendRichMessage or MarkdownV2 send_message.
+
+        Args:
+            client: Telegram ExtBot client instance.
+            text: Message text to send.
+            payload: Base Telegram send payload.
+            rich_message: Whether to use Bot API 10.1+ sendRichMessage.
+        """
+        if rich_message:
+            if not text.strip():
+                return
+
+            base_kwargs = dict(payload)
+            if reply_id := base_kwargs.pop("reply_to_message_id", None):
+                base_kwargs["reply_parameters"] = {
+                    "message_id": int(reply_id),
+                    "allow_sending_without_reply": True,
+                }
+            if thread_id := base_kwargs.get("message_thread_id"):
+                base_kwargs["message_thread_id"] = int(thread_id)
+            if hasattr(markup := base_kwargs.get("reply_markup"), "to_dict"):
+                base_kwargs["reply_markup"] = markup.to_dict()
+
+            chunks = cls._split_message(text, cls.RICH_MAX_MESSAGE_LENGTH)
+            last_idx = len(chunks) - 1
+            for index, chunk in enumerate(chunks):
+                chunk_kwargs = dict(base_kwargs)
+                if index < last_idx:
+                    chunk_kwargs.pop("reply_markup", None)
+                chunk_kwargs["rich_message"] = {"markdown": chunk}
+                await client.do_api_request("sendRichMessage", api_kwargs=chunk_kwargs)
+            return
+
         chunks = cls._split_message(text)
         for index, chunk in enumerate(chunks):
             chunk_payload = dict(payload)
@@ -329,6 +368,7 @@ class TelegramPlatformEvent(AstrMessageEvent):
         client: ExtBot,
         message: MessageChain,
         user_name: str,
+        rich_message: bool = False,
     ) -> None:
         image_path = None
 
@@ -380,7 +420,9 @@ class TelegramPlatformEvent(AstrMessageEvent):
                 if at_user_id and not at_flag:
                     i.text = f"@{at_user_id} {i.text}"
                     at_flag = True
-                await cls._send_text_chunks(client, i.text, payload)
+                await cls._send_text_chunks(
+                    client, i.text, payload, rich_message=rich_message
+                )
             elif isinstance(i, Image):
                 image_path = await i.convert_to_file_path()
                 if _is_gif(image_path):
@@ -425,13 +467,25 @@ class TelegramPlatformEvent(AstrMessageEvent):
                 payload["reply_to_message_id"] = str(reply_message_id)
             if message_thread_id:
                 payload["message_thread_id"] = message_thread_id
-            await cls._send_text_chunks(client, fallback_text, payload)
+            await cls._send_text_chunks(
+                client, fallback_text, payload, rich_message=rich_message
+            )
 
     async def send(self, message: MessageChain) -> None:
         if self.get_message_type() == MessageType.GROUP_MESSAGE:
-            await self.send_with_client(self.client, message, self.message_obj.group_id)
+            await self.send_with_client(
+                self.client,
+                message,
+                self.message_obj.group_id,
+                rich_message=self.rich_message_enabled,
+            )
         else:
-            await self.send_with_client(self.client, message, self.get_sender_id())
+            await self.send_with_client(
+                self.client,
+                message,
+                self.get_sender_id(),
+                rich_message=self.rich_message_enabled,
+            )
         await super().send(message)
 
     async def get_group(
@@ -670,8 +724,10 @@ class TelegramPlatformEvent(AstrMessageEvent):
                 logger.warning(f"不支持的消息类型: {type(i)}")
 
     async def _send_final_segment(self, delta: str, payload: dict[str, Any]) -> None:
-        """将累积文本作为 MarkdownV2 真实消息发送，失败时回退到纯文本。"""
-        await self._send_text_chunks(self.client, delta, payload)
+        """Send accumulated text as a persistent message."""
+        await self._send_text_chunks(
+            self.client, delta, payload, rich_message=self.rich_message_enabled
+        )
 
     async def send_streaming(self, generator, use_fallback: bool = False):
         message_thread_id = None
@@ -729,39 +785,77 @@ class TelegramPlatformEvent(AstrMessageEvent):
         last_sent_text = ""
         done = False  # 信号：生成器已结束
         text_changed = asyncio.Event()  # 有新 token 到达时触发
+        # Serialize draft HTTP calls per stream so break-time cleanup never races
+        # with an in-flight draft request for the previous draft_id.
+        draft_send_lock = asyncio.Lock()
+        int_chat_id = int(user_name)
+        int_thread_id = int(message_thread_id) if message_thread_id else None
 
         async def _draft_sender_loop() -> None:
-            """信号驱动的草稿发送循环，有新内容就发，RTT 自然限流。"""
+            """Signal-driven rich draft loop with zero-fallback direct Bot API calls."""
             nonlocal last_sent_text
             while not done:
                 await text_changed.wait()
                 text_changed.clear()
-                # 发送最新的缓冲区内容（MarkdownV2 渲染，与真实消息一致）
-                if delta and delta != last_sent_text:
-                    draft_text = delta[: self.MAX_MESSAGE_LENGTH]
+                snapshot = delta
+                cur_draft_id = draft_id
+                if not snapshot or snapshot == last_sent_text:
+                    continue
+
+                async with draft_send_lock:
+                    if cur_draft_id != draft_id:
+                        continue
+                    if self.rich_message_enabled:
+                        draft_text = snapshot[: self.RICH_MAX_MESSAGE_LENGTH]
+                        if not draft_text.strip():
+                            continue
+                        markdown = (
+                            f"{draft_text}\n```"
+                            if draft_text.count("```") % 2
+                            else draft_text
+                        )
+                        kwargs: dict[str, Any] = {
+                            "chat_id": int_chat_id,
+                            "draft_id": cur_draft_id,
+                            "rich_message": {"markdown": markdown},
+                        }
+                        if int_thread_id is not None:
+                            kwargs["message_thread_id"] = int_thread_id
+                        try:
+                            await self.client.do_api_request(
+                                "sendRichMessageDraft", api_kwargs=kwargs
+                            )
+                            if cur_draft_id == draft_id:
+                                last_sent_text = snapshot
+                        except Exception as e:
+                            logger.debug(
+                                f"[Telegram] sendRichMessageDraft failed (ignored): {e!s}"
+                            )
+                        continue
+
+                    draft_text = snapshot[: self.MAX_MESSAGE_LENGTH]
                     if draft_text != last_sent_text:
                         try:
-                            md = telegramify_markdown.markdownify(
-                                draft_text,
-                            )
+                            md = telegramify_markdown.markdownify(draft_text)
                             await self._send_message_draft(
                                 user_name,
-                                draft_id,
+                                cur_draft_id,
                                 md,
                                 message_thread_id,
                                 parse_mode="MarkdownV2",
                             )
-                            last_sent_text = draft_text
+                            if cur_draft_id == draft_id:
+                                last_sent_text = draft_text
                         except Exception:
-                            # markdownify 对未闭合语法可能失败，回退纯文本
                             try:
                                 await self._send_message_draft(
                                     user_name,
-                                    draft_id,
+                                    cur_draft_id,
                                     draft_text,
                                     message_thread_id,
                                 )
-                                last_sent_text = draft_text
+                                if cur_draft_id == draft_id:
+                                    last_sent_text = draft_text
                             except Exception as e2:
                                 logger.debug(
                                     f"[Telegram] sendMessageDraft failed (ignored): {e2!s}"
@@ -782,17 +876,26 @@ class TelegramPlatformEvent(AstrMessageEvent):
                 if chain.type == "break":
                     # 分割符：发送真实消息保留内容，重置缓冲区
                     if delta:
-                        # 用 emoji 清空 draft 显示，避免 draft 和真实消息同时可见
-                        await self._send_message_draft(
-                            user_name,
-                            draft_id,
-                            "\u23f3",
-                            message_thread_id,
+                        # Freeze buffer before awaiting so the sender loop cannot re-send
+                        # stale text under the old draft_id and overwrite the hourglass.
+                        segment = delta
+                        old_draft_id = draft_id
+                        delta = ""
+                        last_sent_text = ""
+                        # Rotate draft_id immediately so in-flight requests discard their state
+                        draft_id = self._allocate_draft_id()
+                        # Wait for any in-flight send on old_draft_id before clearing it
+                        async with draft_send_lock:
+                            await self._send_message_draft(
+                                user_name,
+                                old_draft_id,
+                                "\u23f3",
+                                message_thread_id,
+                            )
+                        await self._send_final_segment(segment, payload)
+                        logger.debug(
+                            f"[Telegram] Streaming segment flushed: {len(segment)} chars"
                         )
-                        await self._send_final_segment(delta, payload)
-                    delta = ""
-                    last_sent_text = ""
-                    draft_id = self._allocate_draft_id()
                     continue
 
                 await self._process_chain_items(

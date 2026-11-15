@@ -845,6 +845,10 @@
         "description": "Polling Restart Delay",
         "hint": "Waiting time in seconds when the polling loop needs to restart after unexpected exits. Defaults to 5s."
       },
+      "telegram_rich_message": {
+        "description": "Rich Message",
+        "hint": "When enabled, AstrBot sends messages using Telegram Bot API 10.1+ Rich Message endpoints. Requires server and client support."
+      },
       "telegram_token": {
         "description": "Bot Token",
         "hint": "If you are in mainland China, set a proxy or change api_base in Other Settings."

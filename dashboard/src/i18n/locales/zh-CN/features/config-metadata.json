@@ -866,6 +866,10 @@
         "description": "轮询重启延迟",
         "hint": "当轮询意外结束尝试自动重启时的延迟时间，单位为秒。默认为 5s。"
       },
+      "telegram_rich_message": {
+        "description": "富文本消息",
+        "hint": "启用后，将使用 Telegram Bot API 10.1+ 富文本接口发送消息。需要服务端与客户端支持。"
+      },
       "telegram_token": {
         "description": "Bot Token",
         "hint": "如果你的网络环境为中国大陆，请在 `其他配置` 处设置代理或更改 api_base。"

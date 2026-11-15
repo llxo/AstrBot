@@ -1040,6 +1040,7 @@ class TelegramPlatformAdapter(Platform):
             platform_meta=self.meta(),
             session_id=message.session_id,
             client=self.client,
+            rich_message_enabled=bool(self.config.get("telegram_rich_message", False)),
         )
 
     async def handle_msg(self, message: AstrBotMessage) -> None:

@@ -461,6 +461,7 @@ CONFIG_METADATA_2 = {
                         "telegram_command_auto_refresh": True,
                         "telegram_command_register_interval": 300,
                         "telegram_polling_restart_delay": 5.0,
+                        "telegram_rich_message": False,
                     },
                     "Discord": {
                         "id": "discord",
@@ -907,6 +908,12 @@ CONFIG_METADATA_2 = {
                         "description": "轮询重启延迟",
                         "type": "float",
                         "hint": "当轮询意外结束尝试自动重启时的延迟时间，理论上越短恢复越快，但过短（<0.1s）可能导致死循环针对 API 服务器的请求阻断。单位为秒。默认为 5s。",
+                        "show_key": True,
+                    },
+                    "telegram_rich_message": {
+                        "description": "富文本消息",
+                        "type": "bool",
+                        "hint": "启用后，将使用 Telegram Bot API 10.1+ 富文本接口发送消息。需要服务端与客户端支持。",
                         "show_key": True,
                     },
                     "id": {

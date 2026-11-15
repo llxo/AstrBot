@@ -73,6 +73,21 @@ LIVE_MODE_SYSTEM_PROMPT = (
     "\n</live_mode_instructions>"
 )
 
+TELEGRAM_RICH_MESSAGE_PROMPT = (
+    "<telegram_rich_message_instructions>\n"
+    "Telegram renders GitHub-flavored Markdown natively; write the final Markdown directly.\n"
+    "Inline: `**bold**` `*italic*` `~~strike~~` `==mark==` `||spoiler||` `` `code` `` `$x^2$` "
+    "`[text](https://…)` `[^1]: note`; HTML `<u>` `<mark>` `<sub>`.\n"
+    "Blocks: `#`-`######` headings, `---`, `- item`, `1. item`, `> quote`, ```lang fences, "
+    "`$$E=mc^2$$`, `<details><summary>`, `<aside>`.\n"
+    "Tables: pipes with `:---`/`:---:`/`---:` alignment and inline markup; "
+    "`<table bordered striped compact>` adds `<caption>`/`colspan`/`rowspan`.\n"
+    'Media: own block `![](https://…/a.jpg "caption")`, `<img>`/`<video>`/`<tg-collage>`; buttons '
+    '`<tg-button-row><tg-button type="url" url="…">Open</tg-button></tg-button-row>`.\n'
+    "One message holds 32000 chars; split longer answers.\n"
+    "</telegram_rich_message_instructions>"
+)
+
 
 @dataclass(slots=True)
 class MainAgentBuildResult:
@@ -192,6 +207,10 @@ async def build_main_agent(
         req.system_prompt += f"\n{TOOL_CALL_PROMPT_SKILLS_LIKE_MODE}\n"
     if event.get_extra("action_type") == "live":
         req.system_prompt += f"\n{LIVE_MODE_SYSTEM_PROMPT}\n"
+    elif event.get_platform_name() == "telegram" and getattr(
+        event, "rich_message_enabled", False
+    ):
+        req.system_prompt += f"\n{TELEGRAM_RICH_MESSAGE_PROMPT}\n"
     req.system_prompt += search_instructions
 
     # Final model selection happens after captioning, so only remaining images count.
